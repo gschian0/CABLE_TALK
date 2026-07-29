@@ -50,13 +50,13 @@ export async function enumerateAudioSources(): Promise<AudioSourceDesc[]> {
     },
     {
       id: "bus:send-a",
-      label: "Bus A (routed mix)",
+      label: "Bus A (silent placeholder)",
       kind: "bus",
       channels: 2,
     },
     {
       id: "bus:send-b",
-      label: "Bus B (routed mix)",
+      label: "Bus B (silent placeholder)",
       kind: "bus",
       channels: 2,
     },

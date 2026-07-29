@@ -802,8 +802,10 @@ export default function App() {
         <aside className="panel stack">
           <h2>Audio patchbay</h2>
           <p className="muted">
-            Mic + system/loopback + buses. Toggle sends to route selected channels
-            across the cable.
+            This panel only <b>sends Mac audio → Windows</b>. Hearing the other
+            machine is automatic under Live preview (use{" "}
+            <b>Enable remote sound</b> if silent). Bus A/B are silent placeholders
+            — leave them unchecked unless you know you need them.
           </p>
           <div className="patchbay">
             {strips.map((strip) => {
@@ -814,6 +816,7 @@ export default function App() {
                     <div>{src?.label ?? strip.sourceId}</div>
                     <div className="muted">
                       {src?.kind} · {src?.channels ?? 2} ch
+                      {src?.kind === "bus" ? " · silent until routed" : ""}
                     </div>
                   </div>
                   <label className="toggle">
@@ -832,7 +835,7 @@ export default function App() {
                     />
                     send
                   </label>
-                  <span className="muted">→ remote</span>
+                  <span className="muted">→ Windows</span>
                 </div>
               );
             })}
@@ -863,12 +866,12 @@ export default function App() {
             </button>
           </div>
           <p className="muted">
-            Uncheck send + Apply, or Stop audio, to tear down the mic. Mute keeps
-            capture but silences the cable.
+            To send your Mac mic: check <b>Default microphone</b> (or a named mic) →
+            Apply. Uncheck send + Apply, or Stop audio, to tear down outbound mic.
           </p>
           <p className="muted">
-            Windows: system audio via display capture (include system audio). macOS:
-            use BlackHole / ScreenCaptureKit — see README.
+            Windows sends with their patchbay. On Mac you only need Enable remote
+            sound — not Bus A/B.
           </p>
 
           <h2>Session log</h2>
