@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSCameraUsageDescription</key>
+	<string>CABLE TALK needs the camera to send video over the peer link.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>CABLE TALK needs the microphone for the audio patchbay over the peer link.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>CABLE TALK may capture system or loopback audio for the patchbay.</string>
+</dict>
+</plist>

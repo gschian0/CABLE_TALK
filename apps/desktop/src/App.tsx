@@ -352,22 +352,31 @@ export default function App() {
       return;
     }
 
-    const stream = await captureVideoSource(src, route.resolution);
-    videoStreamRef.current = stream;
-    if (localVideoRef.current) localVideoRef.current.srcObject = stream;
-    setVideoRoute((r) => ({ ...r, ...override, enabled: true }));
+    try {
+      const stream = await captureVideoSource(src, route.resolution);
+      videoStreamRef.current = stream;
+      if (localVideoRef.current) {
+        localVideoRef.current.srcObject = stream;
+        void localVideoRef.current.play().catch(() => undefined);
+      }
+      setVideoRoute((r) => ({ ...r, ...override, enabled: true }));
 
-    if (route.destination === "remote") {
-      const audioTracks =
-        session.localStream?.getAudioTracks() ??
-        Array.from(audioStreamsRef.current.values()).flatMap((s) => s.getAudioTracks());
-      const out = new MediaStream([...stream.getVideoTracks(), ...audioTracks]);
-      await session.publishStream(out);
-      await session.setVideoBitrate(route.bitrateKbps);
-      setLogs((l) => [
-        `video ${src.label} → remote @ ${route.resolution} / ${route.bitrateKbps} kbps`,
-        ...l,
-      ]);
+      if (route.destination === "remote") {
+        const audioTracks =
+          session.localStream?.getAudioTracks() ??
+          Array.from(audioStreamsRef.current.values()).flatMap((s) => s.getAudioTracks());
+        const out = new MediaStream([...stream.getVideoTracks(), ...audioTracks]);
+        await session.publishStream(out);
+        await session.setVideoBitrate(route.bitrateKbps);
+        setLogs((l) => [
+          `video ${src.label} → remote @ ${route.resolution} / ${route.bitrateKbps} kbps`,
+          ...l,
+        ].slice(0, 80));
+      } else {
+        setLogs((l) => [`video ${src.label} → local preview`, ...l].slice(0, 80));
+      }
+    } catch (e) {
+      setLogs((l) => [`video route failed: ${e}`, ...l].slice(0, 80));
     }
   }
 

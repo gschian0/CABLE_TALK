@@ -558,12 +558,16 @@ export class CableSession {
     this.localStream = stream;
     let needRenegotiate = false;
     for (const track of stream.getTracks()) {
-      const kindSender = this.pc.getSenders().find((s) => s.track?.kind === track.kind);
-      if (kindSender) {
-        await kindSender.replaceTrack(track);
+      const sender =
+        this.pc.getSenders().find((s) => s.track?.kind === track.kind) ??
+        this.pc.getTransceivers().find((t) => t.receiver.track.kind === track.kind)?.sender;
+      if (sender) {
+        await sender.replaceTrack(track);
+        this.log(`replaced ${track.kind} track`);
       } else {
         this.pc.addTrack(track, stream);
         needRenegotiate = true;
+        this.log(`added ${track.kind} track (will renegotiate)`);
       }
     }
     // Drop outbound audio if the new mix has none (mute / clear patch).
