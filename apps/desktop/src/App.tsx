@@ -201,13 +201,24 @@ export default function App() {
         ),
     });
     sessionRef.current = session;
+    session.setLanIps(
+      addrs
+        .filter((a) => a.is_private)
+        .sort((a, b) => Number(a.is_link_local) - Number(b.is_link_local))
+        .map((a) => a.ip)
+    );
     session.setLinkType(linkBadge === "thunderbolt" ? "thunderbolt" : "wifi");
     await session.connect(`ws://127.0.0.1:${port}`);
-    setLogs((l) => [`hosting on :${port}`, ...l]);
+    const lan = addrs.find((a) => a.is_private && !a.is_link_local)?.ip ?? "192.168.x.x";
+    setLogs((l) => [`hosting — Join ${lan}:${port} with the pairing code`, ...l]);
   }
 
   async function joinSession(host = joinHost, port = joinPort, code = joinCode) {
     if (!identity) return;
+    if (!code.trim()) {
+      setLogs((l) => ["enter host pairing code first", ...l].slice(0, 80));
+      return;
+    }
     const session = new CableSession(identity.peer_id, identity.name, "guest", {
       onPhase: setPhase,
       onChat: (m) => setChat((c) => [...c, m]),
@@ -229,6 +240,12 @@ export default function App() {
         ),
     });
     sessionRef.current = session;
+    session.setLanIps(
+      addrs
+        .filter((a) => a.is_private)
+        .sort((a, b) => Number(a.is_link_local) - Number(b.is_link_local))
+        .map((a) => a.ip)
+    );
     session.setLinkType(linkBadge === "thunderbolt" ? "thunderbolt" : "wifi");
     await session.connect(`ws://${host}:${port}`, code.trim());
   }
@@ -448,10 +465,9 @@ export default function App() {
                       onClick={() => {
                         setJoinHost(p.host);
                         setJoinPort(p.port);
-                        void joinSession(p.host, p.port, joinCode);
                       }}
                     >
-                      Connect
+                      Use IP
                     </button>
                   </li>
                 ))}

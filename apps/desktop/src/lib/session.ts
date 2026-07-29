@@ -34,12 +34,22 @@ export interface SessionCallbacks {
   onClock?: (offsetMs: number, rttMs: number) => void;
 }
 
-const ICE_SERVERS: RTCIceServer[] = []; // LAN / Thunderbolt only — no public STUN required on same L2
+const ICE_SERVERS: RTCIceServer[] = [
+  { urls: "stun:stun.cloudflare.com:3478" },
+];
 
 function preferHostCandidates(pc: RTCPeerConnection) {
-  // Soft preference: when gathering, host (incl. link-local) candidates are used first by default
-  // without TURN. We log candidate types for debugging Thunderbolt Bridge paths.
   pc.onicecandidate = null;
+}
+
+function lanIp(lanIps: string[]): string | undefined {
+  return lanIps.find((ip) => !ip.startsWith("169.254.")) ?? lanIps[0];
+}
+
+function rewriteMdnsHost(text: string, lanIps: string[]): string {
+  const ip = lanIp(lanIps);
+  if (!ip) return text;
+  return text.replace(/\b[0-9a-f-]{36}\.local\b/gi, ip);
 }
 
 export class CableSession {
@@ -69,12 +79,17 @@ export class CableSession {
   private envelopeSeq = 0;
   private paired = false;
   private offering = false;
+  private lanIps: string[] = [];
 
   constructor(peerId: string, name: string, role: PeerRole, cbs: SessionCallbacks = {}) {
     this.peerId = peerId;
     this.name = name;
     this.role = role;
     this.cbs = cbs;
+  }
+
+  setLanIps(ips: string[]) {
+    this.lanIps = ips.filter((ip) => /^\d+\.\d+\.\d+\.\d+$/.test(ip));
   }
 
   private setPhase(p: SessionPhase) {
@@ -126,14 +141,19 @@ export class CableSession {
     this.pc.onicecandidate = (ev) => {
       if (!ev.candidate) return;
       const c = ev.candidate;
+      const candidate = rewriteMdnsHost(c.candidate, this.lanIps);
       this.log(`ICE ${c.type ?? "?"} ${c.address ?? ""}:${c.port ?? ""}`);
       this.sendSignal({
         type: "ice",
-        candidate: c.candidate,
+        candidate,
         sdpMid: c.sdpMid,
         sdpMLineIndex: c.sdpMLineIndex,
         from: this.peerId,
       });
+    };
+
+    this.pc.oniceconnectionstatechange = () => {
+      this.log(`ice: ${this.pc?.iceConnectionState}`);
     };
 
     this.pc.onconnectionstatechange = () => {
@@ -200,8 +220,8 @@ export class CableSession {
     if (type === "pair-ok" || type === "pairOk") {
       this.paired = true;
       this.log("paired");
-      if (this.role === "host" && this.pc && !this.pc.localDescription) {
-        await this.makeOffer();
+      if (this.role === "host" && this.pc) {
+        await this.makeOffer(true);
       }
       return;
     }
@@ -211,25 +231,34 @@ export class CableSession {
       return;
     }
     if (type === "ready") {
-      if (this.role === "host" && this.paired) {
-        await this.makeOffer();
-      }
+      // Host waits for a guest (peers / pair-ok) before offering.
       return;
     }
     if (type === "peers") {
       const peers = (msg as { peers?: string[] }).peers ?? [];
+      this.log(`peers: ${peers.length}`);
       if (this.role === "host" && this.paired && peers.length > 1) {
-        await this.makeOffer();
+        await this.makeOffer(true);
       }
       return;
     }
     if (type === "offer") {
       const m = msg as Extract<SignalingMessage, { type: "offer" }>;
       if (m.from === this.peerId) return;
-      await this.pc?.setRemoteDescription({ type: "offer", sdp: m.sdp });
-      const answer = await this.pc!.createAnswer();
-      await this.pc!.setLocalDescription(answer);
-      this.sendSignal({ type: "answer", sdp: answer.sdp!, from: this.peerId });
+      this.log("got offer");
+      try {
+        await this.pc?.setRemoteDescription({ type: "offer", sdp: m.sdp });
+        const answer = await this.pc!.createAnswer();
+        await this.pc!.setLocalDescription(answer);
+        this.sendSignal({
+          type: "answer",
+          sdp: rewriteMdnsHost(answer.sdp!, this.lanIps),
+          from: this.peerId,
+        });
+        this.log("sent answer");
+      } catch (e) {
+        this.log(`offer failed: ${e}`);
+      }
       return;
     }
     if (type === "answer") {
@@ -258,14 +287,19 @@ export class CableSession {
 
   private async makeOffer(force = false) {
     if (!this.pc) return;
-    if (!force && this.pc.localDescription) return;
     if (this.offering) return;
+    if (!force && this.pc.localDescription) return;
     this.offering = true;
     try {
       if (!this.chatDc && this.role === "host") this.createChannels();
       const offer = await this.pc.createOffer();
       await this.pc.setLocalDescription(offer);
-      this.sendSignal({ type: "offer", sdp: offer.sdp!, from: this.peerId });
+      this.sendSignal({
+        type: "offer",
+        sdp: rewriteMdnsHost(offer.sdp!, this.lanIps),
+        from: this.peerId,
+      });
+      this.log(force ? "sent offer (guest present)" : "sent offer");
     } finally {
       this.offering = false;
     }
