@@ -92,6 +92,7 @@ export default function App() {
   const [transfer, setTransfer] = useState<string>("");
   const [timedFlash, setTimedFlash] = useState(false);
   const [timedLabel, setTimedLabel] = useState("");
+  const [audioMuted, setAudioMuted] = useState(false);
 
   const sessionRef = useRef<CableSession | null>(null);
   const localVideoRef = useRef<HTMLVideoElement>(null);
@@ -253,6 +254,13 @@ export default function App() {
     setDraft("");
   }
 
+  async function stopCapturedAudio() {
+    for (const stream of audioStreamsRef.current.values()) {
+      stream.getTracks().forEach((t) => t.stop());
+    }
+    audioStreamsRef.current.clear();
+  }
+
   async function applyAudioPatch() {
     const session = sessionRef.current;
     if (!session) return;
@@ -262,16 +270,31 @@ export default function App() {
       const src = audioSources.find((a) => a.id === strip.sourceId);
       if (!src) continue;
       let stream = audioStreamsRef.current.get(src.id);
-      if (!stream) {
+      if (!stream || stream.getAudioTracks().every((t) => t.readyState === "ended")) {
         stream = await captureAudioSource(src);
         audioStreamsRef.current.set(src.id, stream);
       }
+      stream.getAudioTracks().forEach((t) => {
+        t.enabled = true;
+      });
       streams.push(stream);
     }
+
+    // Stop captures that are no longer routed
+    for (const [id, stream] of [...audioStreamsRef.current.entries()]) {
+      if (!enabled.some((s) => s.sourceId === id)) {
+        stream.getTracks().forEach((t) => t.stop());
+        audioStreamsRef.current.delete(id);
+      }
+    }
+
     if (streams.length === 0) {
-      setLogs((l) => ["no audio routes enabled", ...l]);
+      await session.clearOutboundAudio();
+      setAudioMuted(false);
+      setLogs((l) => ["audio patch cleared (mic off)", ...l].slice(0, 80));
       return;
     }
+
     const mixed = await mixAudioStreams(streams);
     const existingVideo = videoStreamRef.current?.getVideoTracks() ?? [];
     const out = new MediaStream([
@@ -279,7 +302,19 @@ export default function App() {
       ...existingVideo,
     ]);
     await session.publishStream(out);
-    setLogs((l) => [`patched ${streams.length} audio source(s) → remote`, ...l]);
+    setAudioMuted(false);
+    setLogs((l) => [`patched ${streams.length} audio source(s) → remote`, ...l].slice(0, 80));
+  }
+
+  function muteAudio(muted: boolean) {
+    sessionRef.current?.setOutboundAudioMuted(muted);
+    for (const stream of audioStreamsRef.current.values()) {
+      stream.getAudioTracks().forEach((t) => {
+        t.enabled = !muted;
+      });
+    }
+    setAudioMuted(muted);
+    setLogs((l) => [`audio ${muted ? "muted" : "unmuted"}`, ...l].slice(0, 80));
   }
 
   async function applyVideoRoute(override?: Partial<VideoRouteState>) {
@@ -519,6 +554,17 @@ export default function App() {
       </header>
 
       <div className={`workspace ${timedFlash ? "timed-flash" : ""}`}>
+        {!connected && (
+          <div className="panel stack" style={{ gridColumn: "1 / -1" }}>
+            <h2>Waiting for peer</h2>
+            <p className="muted">
+              Chat, A/V, clock, and file transfer unlock after WebRTC connects.
+              On the other machine: Join with this PC&apos;s LAN IP{" "}
+              <b>{addrs.find((a) => a.is_private && !a.is_link_local)?.ip ?? "192.168.x.x"}</b>
+              , port <b>7842</b>, and the pairing code. Session phase: <b>{phase}</b>.
+            </p>
+          </div>
+        )}
         <aside className="panel stack">
           <h2>Chat</h2>
           <div className="chat-log">
@@ -713,6 +759,32 @@ export default function App() {
           <button className="primary" disabled={!connected} onClick={() => void applyAudioPatch()}>
             Apply patch → cable
           </button>
+          <div className="row">
+            <button
+              disabled={!connected}
+              onClick={() => muteAudio(!audioMuted)}
+            >
+              {audioMuted ? "Unmute" : "Mute"}
+            </button>
+            <button
+              disabled={!connected}
+              onClick={() => {
+                setStrips((all) => all.map((s) => ({ ...s, sendToRemote: false })));
+                void (async () => {
+                  await stopCapturedAudio();
+                  await sessionRef.current?.clearOutboundAudio();
+                  setAudioMuted(false);
+                  setLogs((l) => ["mic / patch stopped", ...l].slice(0, 80));
+                })();
+              }}
+            >
+              Stop audio
+            </button>
+          </div>
+          <p className="muted">
+            Uncheck send + Apply, or Stop audio, to tear down the mic. Mute keeps
+            capture but silences the cable.
+          </p>
           <p className="muted">
             Windows: system audio via display capture (include system audio). macOS:
             use BlackHole / ScreenCaptureKit — see README.

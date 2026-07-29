@@ -200,8 +200,8 @@ export class CableSession {
     if (type === "pair-ok" || type === "pairOk") {
       this.paired = true;
       this.log("paired");
-      if (this.role === "host" && this.pc && !this.pc.localDescription) {
-        await this.makeOffer();
+      if (this.role === "host" && this.pc) {
+        await this.makeOffer(true);
       }
       return;
     }
@@ -211,15 +211,14 @@ export class CableSession {
       return;
     }
     if (type === "ready") {
-      if (this.role === "host" && this.paired) {
-        await this.makeOffer();
-      }
+      // Host waits until a guest appears (peers) before offering.
       return;
     }
     if (type === "peers") {
       const peers = (msg as { peers?: string[] }).peers ?? [];
+      this.log(`signaling peers: ${peers.length}`);
       if (this.role === "host" && this.paired && peers.length > 1) {
-        await this.makeOffer();
+        await this.makeOffer(true);
       }
       return;
     }
@@ -258,14 +257,16 @@ export class CableSession {
 
   private async makeOffer(force = false) {
     if (!this.pc) return;
-    if (!force && this.pc.localDescription) return;
     if (this.offering) return;
+    // First offer only once unless forced (guest just joined after a premature gather).
+    if (!force && this.pc.localDescription) return;
     this.offering = true;
     try {
       if (!this.chatDc && this.role === "host") this.createChannels();
       const offer = await this.pc.createOffer();
       await this.pc.setLocalDescription(offer);
       this.sendSignal({ type: "offer", sdp: offer.sdp!, from: this.peerId });
+      this.log(force ? "sent offer (guest present)" : "sent offer");
     } finally {
       this.offering = false;
     }
@@ -506,9 +507,43 @@ export class CableSession {
         needRenegotiate = true;
       }
     }
+    // Drop outbound audio if the new mix has none (mute / clear patch).
+    if (stream.getAudioTracks().length === 0) {
+      for (const sender of this.pc.getSenders()) {
+        if (sender.track?.kind === "audio") {
+          await sender.replaceTrack(null);
+        }
+      }
+    }
     if (needRenegotiate && this.pc.signalingState === "stable") {
       await this.makeOffer(true);
     }
+  }
+
+  /** Soft mute: keep capture, stop sending audio to peer. */
+  setOutboundAudioMuted(muted: boolean) {
+    for (const sender of this.pc?.getSenders() ?? []) {
+      if (sender.track?.kind === "audio") {
+        sender.track.enabled = !muted;
+      }
+    }
+    this.localStream?.getAudioTracks().forEach((t) => {
+      t.enabled = !muted;
+    });
+  }
+
+  /** Hard clear: remove audio from the peer connection. */
+  async clearOutboundAudio() {
+    if (!this.pc) return;
+    for (const sender of this.pc.getSenders()) {
+      if (sender.track?.kind === "audio") {
+        await sender.replaceTrack(null);
+      }
+    }
+    this.localStream?.getAudioTracks().forEach((t) => {
+      t.stop();
+      this.localStream?.removeTrack(t);
+    });
   }
 
   async setVideoBitrate(kbps: number) {
