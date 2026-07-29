@@ -1,0 +1,22 @@
+{
+  "name": "cable-talk",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Mac ↔ Windows P2P sync fabric: chat, A/V, timed media, binary streams",
+  "workspaces": [
+    "apps/desktop",
+    "packages/protocol"
+  ],
+  "scripts": {
+    "dev": "npm run dev -w @cable-talk/desktop",
+    "build": "npm run build -w @cable-talk/desktop",
+    "tauri": "npm run tauri -w @cable-talk/desktop",
+    "tauri:dev": "npm run tauri:dev -w @cable-talk/desktop",
+    "tauri:build": "npm run tauri:build -w @cable-talk/desktop",
+    "protocol:build": "npm run build -w @cable-talk/protocol",
+    "typecheck": "npm run typecheck -w @cable-talk/protocol && npm run typecheck -w @cable-talk/desktop"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

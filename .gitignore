@@ -1,0 +1,13 @@
+node_modules/
+dist/
+target/
+apps/desktop/dist/
+packages/protocol/dist/
+.DS_Store
+*.log
+.env
+.env.*
+.idea/
+.vscode/
+apps/desktop/src-tauri/target/
+gen/

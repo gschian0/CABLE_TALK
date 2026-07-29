@@ -1,0 +1,559 @@
+import {
+  CHANNELS,
+  type ChatMessage,
+  type ControlMessage,
+  type DataChannelHeader,
+  type LinkType,
+  type PeerRole,
+  type SignalingMessage,
+  type StreamMeters,
+  createEnvelope,
+} from "@cable-talk/protocol";
+
+export type SessionPhase =
+  | "idle"
+  | "connecting"
+  | "pairing"
+  | "connected"
+  | "failed";
+
+export interface SessionCallbacks {
+  onPhase?: (phase: SessionPhase) => void;
+  onChat?: (msg: ChatMessage) => void;
+  onControl?: (msg: ControlMessage) => void;
+  onMeters?: (meters: StreamMeters) => void;
+  onRemoteStream?: (stream: MediaStream | null) => void;
+  onDataProgress?: (info: {
+    transferId: string;
+    name: string;
+    received: number;
+    total: number;
+    done?: boolean;
+  }) => void;
+  onLog?: (line: string) => void;
+  onClock?: (offsetMs: number, rttMs: number) => void;
+}
+
+const ICE_SERVERS: RTCIceServer[] = []; // LAN / Thunderbolt only — no public STUN required on same L2
+
+function preferHostCandidates(pc: RTCPeerConnection) {
+  // Soft preference: when gathering, host (incl. link-local) candidates are used first by default
+  // without TURN. We log candidate types for debugging Thunderbolt Bridge paths.
+  pc.onicecandidate = null;
+}
+
+export class CableSession {
+  peerId: string;
+  name: string;
+  role: PeerRole;
+  phase: SessionPhase = "idle";
+  pc: RTCPeerConnection | null = null;
+  ws: WebSocket | null = null;
+  chatDc: RTCDataChannel | null = null;
+  controlDc: RTCDataChannel | null = null;
+  dataDc: RTCDataChannel | null = null;
+  localStream: MediaStream | null = null;
+  private cbs: SessionCallbacks;
+  private clockSeq = 0;
+  private pendingPings = new Map<number, number>();
+  private offsetMs = 0;
+  private rttMs = 0;
+  private metersTimer: number | null = null;
+  private bytesWindow = 0;
+  private lastByteTs = performance.now();
+  private linkType: LinkType = "unknown";
+  private incomingFiles = new Map<
+    string,
+    { name: string; size: number; chunks: Uint8Array[]; received: number }
+  >();
+  private envelopeSeq = 0;
+  private paired = false;
+  private offering = false;
+
+  constructor(peerId: string, name: string, role: PeerRole, cbs: SessionCallbacks = {}) {
+    this.peerId = peerId;
+    this.name = name;
+    this.role = role;
+    this.cbs = cbs;
+  }
+
+  private setPhase(p: SessionPhase) {
+    this.phase = p;
+    this.cbs.onPhase?.(p);
+  }
+
+  private log(line: string) {
+    this.cbs.onLog?.(line);
+  }
+
+  setLinkType(t: LinkType) {
+    this.linkType = t;
+    this.sendControl({ kind: "link-hint", linkType: t });
+  }
+
+  async connect(signalingUrl: string, pairingCode?: string) {
+    this.setPhase("connecting");
+    this.ws = new WebSocket(signalingUrl);
+
+    await new Promise<void>((resolve, reject) => {
+      if (!this.ws) return reject(new Error("no ws"));
+      this.ws.onopen = () => resolve();
+      this.ws.onerror = () => reject(new Error("signaling websocket failed"));
+    });
+
+    this.ws.onmessage = (ev) => this.onSignaling(String(ev.data));
+    this.sendSignal({
+      type: "hello",
+      peerId: this.peerId,
+      name: this.name,
+      role: this.role,
+    });
+
+    if (pairingCode) {
+      this.setPhase("pairing");
+      this.sendSignal({ type: "pair", code: pairingCode, from: this.peerId });
+    } else if (this.role === "host") {
+      this.paired = true;
+    }
+
+    this.pc = new RTCPeerConnection({
+      iceServers: ICE_SERVERS,
+      iceTransportPolicy: "all",
+      bundlePolicy: "max-bundle",
+    });
+    preferHostCandidates(this.pc);
+
+    this.pc.onicecandidate = (ev) => {
+      if (!ev.candidate) return;
+      const c = ev.candidate;
+      this.log(`ICE ${c.type ?? "?"} ${c.address ?? ""}:${c.port ?? ""}`);
+      if (c.address?.startsWith("169.254.")) {
+        this.linkType = "thunderbolt";
+      }
+      this.sendSignal({
+        type: "ice",
+        candidate: c.candidate,
+        sdpMid: c.sdpMid,
+        sdpMLineIndex: c.sdpMLineIndex,
+        from: this.peerId,
+      });
+    };
+
+    this.pc.onconnectionstatechange = () => {
+      const s = this.pc?.connectionState;
+      this.log(`pc state: ${s}`);
+      if (s === "connected") {
+        this.setPhase("connected");
+        this.startMeters();
+        this.startClockSync();
+      }
+      if (s === "failed" || s === "disconnected") {
+        this.setPhase(s === "failed" ? "failed" : this.phase);
+      }
+    };
+
+    this.pc.ontrack = (ev) => {
+      const stream = ev.streams[0] ?? new MediaStream([ev.track]);
+      this.cbs.onRemoteStream?.(stream);
+    };
+
+    if (this.role === "host") {
+      this.createChannels();
+      // Host waits for guest pair-ok / ready then creates offer after guest hello
+    } else {
+      this.pc.ondatachannel = (ev) => this.attachChannel(ev.channel);
+    }
+  }
+
+  private createChannels() {
+    if (!this.pc) return;
+    this.chatDc = this.pc.createDataChannel(CHANNELS.chat, { ordered: true });
+    this.controlDc = this.pc.createDataChannel(CHANNELS.control, { ordered: true });
+    this.dataDc = this.pc.createDataChannel(CHANNELS.data, {
+      ordered: true,
+      maxRetransmits: 10,
+    });
+    this.attachChannel(this.chatDc);
+    this.attachChannel(this.controlDc);
+    this.attachChannel(this.dataDc);
+  }
+
+  private attachChannel(dc: RTCDataChannel) {
+    dc.binaryType = "arraybuffer";
+    if (dc.label === CHANNELS.chat) this.chatDc = dc;
+    if (dc.label === CHANNELS.control) this.controlDc = dc;
+    if (dc.label === CHANNELS.data) this.dataDc = dc;
+
+    dc.onopen = () => this.log(`dc open: ${dc.label}`);
+    dc.onmessage = (ev) => this.onDcMessage(dc.label, ev.data);
+  }
+
+  private async onSignaling(raw: string) {
+    let msg: SignalingMessage & { type: string; peers?: string[] };
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      return;
+    }
+
+    // Normalize kebab from Rust server
+    const type = (msg as { type: string }).type;
+
+    if (type === "pair-ok" || type === "pairOk") {
+      this.paired = true;
+      this.log("paired");
+      if (this.role === "host" && this.pc && !this.pc.localDescription) {
+        await this.makeOffer();
+      }
+      return;
+    }
+    if (type === "pair-fail" || type === "pairFail") {
+      this.setPhase("failed");
+      this.log("pairing failed");
+      return;
+    }
+    if (type === "ready") {
+      if (this.role === "host" && this.paired) {
+        await this.makeOffer();
+      }
+      return;
+    }
+    if (type === "peers") {
+      const peers = (msg as { peers?: string[] }).peers ?? [];
+      if (this.role === "host" && this.paired && peers.length > 1) {
+        await this.makeOffer();
+      }
+      return;
+    }
+    if (type === "offer") {
+      const m = msg as Extract<SignalingMessage, { type: "offer" }>;
+      if (m.from === this.peerId) return;
+      await this.pc?.setRemoteDescription({ type: "offer", sdp: m.sdp });
+      const answer = await this.pc!.createAnswer();
+      await this.pc!.setLocalDescription(answer);
+      this.sendSignal({ type: "answer", sdp: answer.sdp!, from: this.peerId });
+      return;
+    }
+    if (type === "answer") {
+      const m = msg as Extract<SignalingMessage, { type: "answer" }>;
+      if (m.from === this.peerId) return;
+      try {
+        await this.pc?.setRemoteDescription({ type: "answer", sdp: m.sdp });
+      } catch (e) {
+        this.log(`answer apply failed: ${e}`);
+      }
+      return;
+    }
+    if (type === "ice") {
+      const m = msg as Extract<SignalingMessage, { type: "ice" }>;
+      try {
+        await this.pc?.addIceCandidate({
+          candidate: m.candidate,
+          sdpMid: m.sdpMid,
+          sdpMLineIndex: m.sdpMLineIndex,
+        });
+      } catch (e) {
+        this.log(`ICE add failed: ${e}`);
+      }
+    }
+  }
+
+  private async makeOffer(force = false) {
+    if (!this.pc) return;
+    if (!force && this.pc.localDescription) return;
+    if (this.offering) return;
+    this.offering = true;
+    try {
+      if (!this.chatDc && this.role === "host") this.createChannels();
+      const offer = await this.pc.createOffer();
+      await this.pc.setLocalDescription(offer);
+      this.sendSignal({ type: "offer", sdp: offer.sdp!, from: this.peerId });
+    } finally {
+      this.offering = false;
+    }
+  }
+
+  private sendSignal(msg: SignalingMessage) {
+    this.ws?.send(JSON.stringify(msg));
+  }
+
+  private onDcMessage(label: string, data: unknown) {
+    if (label === CHANNELS.chat && typeof data === "string") {
+      const msg = JSON.parse(data) as ChatMessage;
+      this.cbs.onChat?.(msg);
+      return;
+    }
+    if (label === CHANNELS.control && typeof data === "string") {
+      const msg = JSON.parse(data) as ControlMessage;
+      this.handleControl(msg);
+      this.cbs.onControl?.(msg);
+      return;
+    }
+    if (label === CHANNELS.data) {
+      this.handleData(data);
+    }
+  }
+
+  private handleControl(msg: ControlMessage) {
+    if (msg.kind === "clock-ping") {
+      this.sendControl({
+        kind: "clock-pong",
+        t0: msg.t0,
+        t1: Date.now(),
+        seq: msg.seq,
+      });
+    } else if (msg.kind === "clock-pong") {
+      const t2 = Date.now();
+      const rtt = Math.max(0, t2 - msg.t0);
+      const offset = msg.t1 - (msg.t0 + t2) / 2;
+      this.rttMs = rtt;
+      this.offsetMs = offset;
+      this.pendingPings.delete(msg.seq);
+      this.cbs.onClock?.(offset, rtt);
+      this.sendControl({ kind: "clock-follow", offsetMs: offset, rttMs: rtt, seq: msg.seq });
+    } else if (msg.kind === "clock-follow") {
+      // Peer shares their view; average lightly
+      this.offsetMs = (this.offsetMs + -msg.offsetMs) / 2;
+      this.rttMs = msg.rttMs;
+      this.cbs.onClock?.(this.offsetMs, this.rttMs);
+    } else if (msg.kind === "link-hint") {
+      this.linkType = msg.linkType;
+    }
+  }
+
+  private handleData(data: unknown) {
+    if (typeof data === "string") {
+      const header = JSON.parse(data) as DataChannelHeader;
+      if (header.kind === "file-start") {
+        this.incomingFiles.set(header.transferId, {
+          name: header.name,
+          size: header.size,
+          chunks: [],
+          received: 0,
+        });
+        this.cbs.onDataProgress?.({
+          transferId: header.transferId,
+          name: header.name,
+          received: 0,
+          total: header.size,
+        });
+      } else if (header.kind === "file-end") {
+        const f = this.incomingFiles.get(header.transferId);
+        if (f) {
+          this.cbs.onDataProgress?.({
+            transferId: header.transferId,
+            name: f.name,
+            received: f.size,
+            total: f.size,
+            done: true,
+          });
+          // Assemble download
+          const blob = new Blob(f.chunks as BlobPart[]);
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = f.name;
+          a.click();
+          URL.revokeObjectURL(url);
+          this.incomingFiles.delete(header.transferId);
+        }
+      } else if (header.kind === "backpressure") {
+        this.log(`peer backpressure ${header.bufferedAmount}/${header.highWater}`);
+      }
+      return;
+    }
+
+    if (data instanceof ArrayBuffer) {
+      this.bytesWindow += data.byteLength;
+      // First 4 bytes magic? Or we send JSON length prefix from sender as separate messages.
+      // Chunk protocol: previous file-chunk header JSON then binary — we use interleaved:
+      // For simplicity sender sends JSON file-chunk then binary blob in next message.
+      // Here treat raw binary as next chunk for the sole open transfer.
+      for (const [id, f] of this.incomingFiles) {
+        f.chunks.push(new Uint8Array(data));
+        f.received += data.byteLength;
+        this.cbs.onDataProgress?.({
+          transferId: id,
+          name: f.name,
+          received: f.received,
+          total: f.size,
+        });
+        break;
+      }
+    }
+  }
+
+  sendChat(text: string) {
+    const msg: ChatMessage = {
+      kind: "text",
+      id: crypto.randomUUID(),
+      from: this.peerId,
+      text,
+      ts: Date.now(),
+    };
+    this.chatDc?.send(JSON.stringify(msg));
+    this.cbs.onChat?.(msg);
+  }
+
+  sendControl(msg: ControlMessage) {
+    if (this.controlDc?.readyState === "open") {
+      this.controlDc.send(JSON.stringify(msg));
+    }
+  }
+
+  cableNow() {
+    return Date.now() + this.offsetMs;
+  }
+
+  scheduleTimed(label: string, delayMs: number, payload?: string) {
+    const pts = this.cableNow() + delayMs;
+    const env = createEnvelope("timed-play", payload ?? label, pts, ++this.envelopeSeq);
+    this.sendControl({ kind: "timed-play", pts: env.pts, label, payload });
+    return env;
+  }
+
+  private startClockSync() {
+    const tick = () => {
+      if (this.controlDc?.readyState !== "open") return;
+      const seq = ++this.clockSeq;
+      const t0 = Date.now();
+      this.pendingPings.set(seq, t0);
+      this.sendControl({ kind: "clock-ping", t0, seq });
+    };
+    tick();
+    window.setInterval(tick, 2000);
+  }
+
+  private startMeters() {
+    if (this.metersTimer) window.clearInterval(this.metersTimer);
+    this.metersTimer = window.setInterval(async () => {
+      const now = performance.now();
+      const dt = (now - this.lastByteTs) / 1000;
+      const mbps = dt > 0 ? (this.bytesWindow * 8) / dt / 1e6 : 0;
+      this.bytesWindow = 0;
+      this.lastByteTs = now;
+
+      let loss = 0;
+      if (this.pc) {
+        try {
+          const stats = await this.pc.getStats();
+          stats.forEach((r) => {
+            if (r.type === "inbound-rtp" && "packetsLost" in r) {
+              const lost = Number(r.packetsLost ?? 0);
+              const received = Number((r as RTCInboundRtpStreamStats).packetsReceived ?? 1);
+              loss = (lost / Math.max(1, lost + received)) * 100;
+            }
+          });
+        } catch {
+          /* ignore */
+        }
+      }
+
+      this.cbs.onMeters?.({
+        rttMs: this.rttMs,
+        bitrateMbps: mbps,
+        clockOffsetMs: this.offsetMs,
+        lossPct: loss,
+        bufferedAmount: this.dataDc?.bufferedAmount ?? 0,
+        linkType: this.linkType,
+      });
+    }, 500);
+  }
+
+  async publishStream(stream: MediaStream) {
+    if (!this.pc) return;
+    this.localStream = stream;
+    let needRenegotiate = false;
+    for (const track of stream.getTracks()) {
+      const kindSender = this.pc.getSenders().find((s) => s.track?.kind === track.kind);
+      if (kindSender) {
+        await kindSender.replaceTrack(track);
+      } else {
+        this.pc.addTrack(track, stream);
+        needRenegotiate = true;
+      }
+    }
+    if (needRenegotiate && this.pc.signalingState === "stable") {
+      await this.makeOffer(true);
+    }
+  }
+
+  async setVideoBitrate(kbps: number) {
+    if (!this.pc) return;
+    for (const sender of this.pc.getSenders()) {
+      if (sender.track?.kind !== "video") continue;
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+      params.encodings[0].maxBitrate = kbps * 1000;
+      await sender.setParameters(params);
+    }
+  }
+
+  async sendFile(file: File, onProgress?: (sent: number, total: number) => void) {
+    const dc = this.dataDc;
+    if (!dc || dc.readyState !== "open") throw new Error("data channel not open");
+    const transferId = crypto.randomUUID();
+    const chunkSize = 16 * 1024;
+    const highWater = 256 * 1024;
+
+    const start: DataChannelHeader = {
+      kind: "file-start",
+      transferId,
+      name: file.name,
+      size: file.size,
+      mime: file.type || "application/octet-stream",
+      chunkSize,
+    };
+    dc.send(JSON.stringify(start));
+
+    let offset = 0;
+    let index = 0;
+    while (offset < file.size) {
+      while (dc.bufferedAmount > highWater) {
+        const bp: DataChannelHeader = {
+          kind: "backpressure",
+          bufferedAmount: dc.bufferedAmount,
+          highWater,
+        };
+        dc.send(JSON.stringify(bp));
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const slice = file.slice(offset, offset + chunkSize);
+      const buf = await slice.arrayBuffer();
+      const header: DataChannelHeader = {
+        kind: "file-chunk",
+        transferId,
+        index,
+        offset,
+        byteLength: buf.byteLength,
+      };
+      dc.send(JSON.stringify(header));
+      dc.send(buf);
+      this.bytesWindow += buf.byteLength;
+      offset += buf.byteLength;
+      index++;
+      onProgress?.(offset, file.size);
+    }
+
+    // Simple checksum placeholder (size-based tag)
+    const end: DataChannelHeader = {
+      kind: "file-end",
+      transferId,
+      checksum: `size:${file.size}`,
+    };
+    dc.send(JSON.stringify(end));
+  }
+
+  close() {
+    if (this.metersTimer) window.clearInterval(this.metersTimer);
+    this.chatDc?.close();
+    this.controlDc?.close();
+    this.dataDc?.close();
+    this.pc?.close();
+    this.ws?.close();
+    this.localStream?.getTracks().forEach((t) => t.stop());
+    this.setPhase("idle");
+  }
+}
