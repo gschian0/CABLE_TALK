@@ -34,9 +34,7 @@ export interface SessionCallbacks {
   onClock?: (offsetMs: number, rttMs: number) => void;
 }
 
-const ICE_SERVERS: RTCIceServer[] = [
-  { urls: "stun:stun.cloudflare.com:3478" },
-];
+const ICE_SERVERS: RTCIceServer[] = [{ urls: "stun:stun.cloudflare.com:3478" }];
 
 function preferHostCandidates(pc: RTCPeerConnection) {
   pc.onicecandidate = null;
@@ -79,7 +77,10 @@ export class CableSession {
   private envelopeSeq = 0;
   private paired = false;
   private offering = false;
+  /** Initial offer after pair-ok — only once. */
+  private offered = false;
   private lanIps: string[] = [];
+  private pendingIce: RTCIceCandidateInit[] = [];
 
   constructor(peerId: string, name: string, role: PeerRole, cbs: SessionCallbacks = {}) {
     this.peerId = peerId;
@@ -108,29 +109,8 @@ export class CableSession {
 
   async connect(signalingUrl: string, pairingCode?: string) {
     this.setPhase("connecting");
-    this.ws = new WebSocket(signalingUrl);
 
-    await new Promise<void>((resolve, reject) => {
-      if (!this.ws) return reject(new Error("no ws"));
-      this.ws.onopen = () => resolve();
-      this.ws.onerror = () => reject(new Error("signaling websocket failed"));
-    });
-
-    this.ws.onmessage = (ev) => this.onSignaling(String(ev.data));
-    this.sendSignal({
-      type: "hello",
-      peerId: this.peerId,
-      name: this.name,
-      role: this.role,
-    });
-
-    if (pairingCode) {
-      this.setPhase("pairing");
-      this.sendSignal({ type: "pair", code: pairingCode, from: this.peerId });
-    } else if (this.role === "host") {
-      this.paired = true;
-    }
-
+    // PC must exist before any signaling — early offers must not be dropped.
     this.pc = new RTCPeerConnection({
       iceServers: ICE_SERVERS,
       iceTransportPolicy: "all",
@@ -165,8 +145,9 @@ export class CableSession {
         this.startMeters();
         this.startClockSync();
       }
-      if (s === "failed" || s === "disconnected") {
-        this.setPhase(s === "failed" ? "failed" : this.phase);
+      if (s === "failed") {
+        this.setPhase("failed");
+        this.log("pc failed — only one side Hosts; other Joins with code");
       }
     };
 
@@ -177,9 +158,34 @@ export class CableSession {
 
     if (this.role === "host") {
       this.createChannels();
-      // Host waits for guest pair-ok / ready then creates offer after guest hello
     } else {
       this.pc.ondatachannel = (ev) => this.attachChannel(ev.channel);
+    }
+
+    this.ws = new WebSocket(signalingUrl);
+    await new Promise<void>((resolve, reject) => {
+      if (!this.ws) return reject(new Error("no ws"));
+      this.ws.onopen = () => resolve();
+      this.ws.onerror = () => reject(new Error("signaling websocket failed"));
+    });
+    this.log(`signaling open ${signalingUrl}`);
+
+    this.ws.onmessage = (ev) => void this.onSignaling(String(ev.data));
+    this.ws.onclose = () => this.log("signaling closed");
+
+    this.sendSignal({
+      type: "hello",
+      peerId: this.peerId,
+      name: this.name,
+      role: this.role,
+    });
+
+    if (pairingCode) {
+      this.setPhase("pairing");
+      this.sendSignal({ type: "pair", code: pairingCode, from: this.peerId });
+      this.log("pair sent");
+    } else if (this.role === "host") {
+      this.paired = true;
     }
   }
 
@@ -206,40 +212,53 @@ export class CableSession {
     dc.onmessage = (ev) => this.onDcMessage(dc.label, ev.data);
   }
 
+  private async flushIce() {
+    if (!this.pc?.remoteDescription) return;
+    const queued = this.pendingIce.splice(0);
+    for (const c of queued) {
+      try {
+        await this.pc.addIceCandidate(c);
+      } catch (e) {
+        this.log(`ICE flush failed: ${e}`);
+      }
+    }
+  }
+
   private async onSignaling(raw: string) {
-    let msg: SignalingMessage & { type: string; peers?: string[] };
+    let msg: SignalingMessage & { type: string; peers?: string[]; message?: string };
     try {
       msg = JSON.parse(raw);
     } catch {
       return;
     }
 
-    // Normalize kebab from Rust server
-    const type = (msg as { type: string }).type;
+    const type = msg.type;
 
+    if (type === "error") {
+      this.log(`signaling error: ${msg.message ?? raw}`);
+      return;
+    }
     if (type === "pair-ok" || type === "pairOk") {
       this.paired = true;
       this.log("paired");
-      if (this.role === "host" && this.pc) {
-        await this.makeOffer(true);
+      // Critical: only offer AFTER guest is paired. Offering on hello/peers
+      // makes the guest answer get rejected ("pair required") — intermittent fail.
+      if (this.role === "host") {
+        await this.makeOffer();
       }
       return;
     }
     if (type === "pair-fail" || type === "pairFail") {
       this.setPhase("failed");
-      this.log("pairing failed");
+      this.log("pairing failed — wrong code?");
       return;
     }
     if (type === "ready") {
-      // Host waits for a guest (peers / pair-ok) before offering.
       return;
     }
     if (type === "peers") {
-      const peers = (msg as { peers?: string[] }).peers ?? [];
+      const peers = msg.peers ?? [];
       this.log(`peers: ${peers.length}`);
-      if (this.role === "host" && this.paired && peers.length > 1) {
-        await this.makeOffer(true);
-      }
       return;
     }
     if (type === "offer") {
@@ -248,6 +267,7 @@ export class CableSession {
       this.log("got offer");
       try {
         await this.pc?.setRemoteDescription({ type: "offer", sdp: m.sdp });
+        await this.flushIce();
         const answer = await this.pc!.createAnswer();
         await this.pc!.setLocalDescription(answer);
         this.sendSignal({
@@ -264,8 +284,10 @@ export class CableSession {
     if (type === "answer") {
       const m = msg as Extract<SignalingMessage, { type: "answer" }>;
       if (m.from === this.peerId) return;
+      this.log("got answer");
       try {
         await this.pc?.setRemoteDescription({ type: "answer", sdp: m.sdp });
+        await this.flushIce();
       } catch (e) {
         this.log(`answer apply failed: ${e}`);
       }
@@ -273,22 +295,34 @@ export class CableSession {
     }
     if (type === "ice") {
       const m = msg as Extract<SignalingMessage, { type: "ice" }>;
+      const init: RTCIceCandidateInit = {
+        candidate: m.candidate,
+        sdpMid: m.sdpMid,
+        sdpMLineIndex: m.sdpMLineIndex,
+      };
+      if (!this.pc?.remoteDescription) {
+        this.pendingIce.push(init);
+        return;
+      }
       try {
-        await this.pc?.addIceCandidate({
-          candidate: m.candidate,
-          sdpMid: m.sdpMid,
-          sdpMLineIndex: m.sdpMLineIndex,
-        });
+        await this.pc.addIceCandidate(init);
       } catch (e) {
         this.log(`ICE add failed: ${e}`);
       }
+      return;
+    }
+    if (type === "bye") {
+      this.log("peer bye");
     }
   }
 
-  private async makeOffer(force = false) {
+  private async makeOffer(renegotiate = false) {
     if (!this.pc) return;
     if (this.offering) return;
-    if (!force && this.pc.localDescription) return;
+    if (this.offered && !renegotiate) {
+      this.log("offer already sent — skip");
+      return;
+    }
     this.offering = true;
     try {
       if (!this.chatDc && this.role === "host") this.createChannels();
@@ -299,7 +333,8 @@ export class CableSession {
         sdp: rewriteMdnsHost(offer.sdp!, this.lanIps),
         from: this.peerId,
       });
-      this.log(force ? "sent offer (guest present)" : "sent offer");
+      this.offered = true;
+      this.log(renegotiate ? "sent renegotiate offer" : "sent offer (after pair-ok)");
     } finally {
       this.offering = false;
     }
@@ -344,7 +379,6 @@ export class CableSession {
       this.cbs.onClock?.(offset, rtt);
       this.sendControl({ kind: "clock-follow", offsetMs: offset, rttMs: rtt, seq: msg.seq });
     } else if (msg.kind === "clock-follow") {
-      // Peer shares their view; average lightly
       this.offsetMs = (this.offsetMs + -msg.offsetMs) / 2;
       this.rttMs = msg.rttMs;
       this.cbs.onClock?.(this.offsetMs, this.rttMs);
@@ -379,7 +413,6 @@ export class CableSession {
             total: f.size,
             done: true,
           });
-          // Assemble download
           const blob = new Blob(f.chunks as BlobPart[]);
           const url = URL.createObjectURL(blob);
           const a = document.createElement("a");
@@ -397,10 +430,6 @@ export class CableSession {
 
     if (data instanceof ArrayBuffer) {
       this.bytesWindow += data.byteLength;
-      // First 4 bytes magic? Or we send JSON length prefix from sender as separate messages.
-      // Chunk protocol: previous file-chunk header JSON then binary — we use interleaved:
-      // For simplicity sender sends JSON file-chunk then binary blob in next message.
-      // Here treat raw binary as next chunk for the sole open transfer.
       for (const [id, f] of this.incomingFiles) {
         f.chunks.push(new Uint8Array(data));
         f.received += data.byteLength;
@@ -475,8 +504,6 @@ export class CableSession {
         }
       });
       const path = `${local} ${remote}`;
-      // Only keep thunderbolt if the host/UI already classified a TB iface.
-      // APIPA 169.254 on Wi-Fi must not flip the badge.
       if (this.linkType === "thunderbolt") {
         this.log(`link path (TB preferred): ${path}`);
         return;
@@ -604,7 +631,6 @@ export class CableSession {
       onProgress?.(offset, file.size);
     }
 
-    // Simple checksum placeholder (size-based tag)
     const end: DataChannelHeader = {
       kind: "file-end",
       transferId,

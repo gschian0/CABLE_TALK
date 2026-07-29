@@ -166,6 +166,9 @@ async fn handle_conn(
                             }
                             Ok(m) => {
                                 if !paired && matches!(m, WireMessage::Offer { .. } | WireMessage::Answer { .. } | WireMessage::Ice { .. }) {
+                                    tracing::warn!(
+                                        "dropping SDP/ICE from {addr} — not paired yet"
+                                    );
                                     let fail = serde_json::to_string(&WireMessage::Error {
                                         message: "pair required before SDP/ICE".into(),
                                     })?;
