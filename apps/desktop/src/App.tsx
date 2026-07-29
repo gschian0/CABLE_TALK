@@ -66,6 +66,7 @@ const emptyMeters: StreamMeters = {
 
 export default function App() {
   const [identity, setIdentity] = useState<Identity | null>(null);
+  const [identityError, setIdentityError] = useState<string | null>(null);
   const [peers, setPeers] = useState<DiscoveredPeer[]>([]);
   const [addrs, setAddrs] = useState<LocalAddress[]>([]);
   const [joinHost, setJoinHost] = useState("127.0.0.1");
@@ -100,9 +101,20 @@ export default function App() {
   const connected = phase === "connected";
 
   const refreshIdentity = useCallback(async () => {
-    const id = await invoke<Identity>("get_identity");
-    setIdentity(id);
-    if (id.pairing_code) setJoinCode(id.pairing_code);
+    try {
+      const id = await invoke<Identity>("get_identity");
+      setIdentity(id);
+      setIdentityError(null);
+      if (id.pairing_code) setJoinCode(id.pairing_code);
+    } catch (e) {
+      const msg = String(e);
+      const inBrowser = typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window);
+      setIdentityError(
+        inBrowser
+          ? "Open the CABLE TALK desktop window (npm run tauri:dev) — not the browser at localhost:1420."
+          : `Failed to load identity: ${msg}`
+      );
+    }
   }, []);
 
   const refreshPeers = useCallback(async () => {
@@ -331,7 +343,12 @@ export default function App() {
           <h1>
             CABLE <span>TALK</span>
           </h1>
-          <p>Loading identity…</p>
+          <p>{identityError ?? "Loading identity…"}</p>
+          {identityError ? (
+            <button type="button" onClick={() => void refreshIdentity()}>
+              Retry
+            </button>
+          ) : null}
         </div>
       </div>
     );
