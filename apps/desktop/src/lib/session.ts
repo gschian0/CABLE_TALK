@@ -567,9 +567,43 @@ export class CableSession {
         needRenegotiate = true;
       }
     }
+    // Empty audio mix = clear outbound mic (uncheck all + Apply, or Stop audio).
+    if (stream.getAudioTracks().length === 0) {
+      for (const sender of this.pc.getSenders()) {
+        if (sender.track?.kind === "audio") {
+          await sender.replaceTrack(null);
+        }
+      }
+    }
     if (needRenegotiate && this.pc.signalingState === "stable") {
       await this.makeOffer(true);
     }
+  }
+
+  /** Soft mute: keep capture devices open, silence what we send to the peer. */
+  setOutboundAudioMuted(muted: boolean) {
+    for (const sender of this.pc?.getSenders() ?? []) {
+      if (sender.track?.kind === "audio") {
+        sender.track.enabled = !muted;
+      }
+    }
+    this.localStream?.getAudioTracks().forEach((t) => {
+      t.enabled = !muted;
+    });
+  }
+
+  /** Hard stop: remove audio from the peer connection and stop local audio tracks. */
+  async clearOutboundAudio() {
+    if (!this.pc) return;
+    for (const sender of this.pc.getSenders()) {
+      if (sender.track?.kind === "audio") {
+        await sender.replaceTrack(null);
+      }
+    }
+    this.localStream?.getAudioTracks().forEach((t) => {
+      t.stop();
+      this.localStream?.removeTrack(t);
+    });
   }
 
   async setVideoBitrate(kbps: number) {
