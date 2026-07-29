@@ -108,7 +108,8 @@ export default function App() {
       const id = await invoke<Identity>("get_identity");
       setIdentity(id);
       setIdentityError(null);
-      if (id.pairing_code) setJoinCode(id.pairing_code);
+      // Do NOT copy local pairing_code into the Join field — that makes guests
+      // accidentally pair with their own code and get pair-fail.
     } catch (e) {
       const msg = String(e);
       const inBrowser = typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window);
@@ -202,13 +203,24 @@ export default function App() {
         ),
     });
     sessionRef.current = session;
+    session.setLanIps(
+      addrs
+        .filter((a) => a.is_private)
+        .sort((a, b) => Number(a.is_link_local) - Number(b.is_link_local))
+        .map((a) => a.ip)
+    );
     session.setLinkType(linkBadge === "thunderbolt" ? "thunderbolt" : "wifi");
     await session.connect(`ws://127.0.0.1:${port}`);
-    setLogs((l) => [`hosting on :${port}`, ...l]);
+    const lan = addrs.find((a) => a.is_private && !a.is_link_local)?.ip ?? "192.168.x.x";
+    setLogs((l) => [`hosting — Join ${lan}:${port} with code ${identity.pairing_code ?? "?"}`, ...l]);
   }
 
   async function joinSession(host = joinHost, port = joinPort, code = joinCode) {
     if (!identity) return;
+    if (!code.trim()) {
+      setLogs((l) => ["enter the HOST pairing code first", ...l].slice(0, 80));
+      return;
+    }
     const session = new CableSession(identity.peer_id, identity.name, "guest", {
       onPhase: setPhase,
       onChat: (m) => setChat((c) => [...c, m]),
@@ -230,7 +242,14 @@ export default function App() {
         ),
     });
     sessionRef.current = session;
+    session.setLanIps(
+      addrs
+        .filter((a) => a.is_private)
+        .sort((a, b) => Number(a.is_link_local) - Number(b.is_link_local))
+        .map((a) => a.ip)
+    );
     session.setLinkType(linkBadge === "thunderbolt" ? "thunderbolt" : "wifi");
+    setLogs((l) => [`joining ${host}:${port}…`, ...l].slice(0, 80));
     await session.connect(`ws://${host}:${port}`, code.trim());
   }
 
@@ -428,8 +447,7 @@ export default function App() {
                 <button
                   className="ghost"
                   onClick={async () => {
-                    const code = await invoke<string>("rotate_pairing_code");
-                    setJoinCode(code);
+                    await invoke<string>("rotate_pairing_code");
                     await refreshIdentity();
                   }}
                 >
@@ -459,7 +477,7 @@ export default function App() {
               <input
                 value={joinCode}
                 onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
-                placeholder="PAIRING CODE"
+                placeholder="HOST pairing code"
               />
               <button className="primary" onClick={() => void joinSession()}>
                 Join
@@ -483,10 +501,9 @@ export default function App() {
                       onClick={() => {
                         setJoinHost(p.host);
                         setJoinPort(p.port);
-                        void joinSession(p.host, p.port, joinCode);
                       }}
                     >
-                      Connect
+                      Use IP
                     </button>
                   </li>
                 ))}

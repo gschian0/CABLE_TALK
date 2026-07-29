@@ -150,7 +150,12 @@ async fn handle_conn(
                             Ok(WireMessage::Pair { code, from }) => {
                                 if pairing.try_pair(&from, &code) {
                                     paired = true;
-                                    let ok = serde_json::to_string(&WireMessage::PairOk { from: from.clone() })?;
+                                    let ok = serde_json::to_string(&WireMessage::PairOk {
+                                        from: from.clone(),
+                                    })?;
+                                    // Guest must receive pair-ok on their own socket; broadcast
+                                    // alone is filtered out because from == guest peer id.
+                                    sink.send(Message::Text(ok.clone().into())).await?;
                                     let _ = hub.tx.send(ok);
                                 } else {
                                     let fail = serde_json::to_string(&WireMessage::PairFail {
@@ -188,10 +193,11 @@ async fn handle_conn(
                 if relay.contains("\"type\":\"pair-ok\"") {
                     paired = true;
                 }
-                // Don't echo back our own messages if we can detect; send all for simplicity
-                // Guests/hosts filter by `from` on the client.
                 if let Some(pid) = &peer_id {
-                    if relay.contains(&format!("\"from\":\"{pid}\"")) {
+                    // Skip own SDP/ICE echoes; pair-ok for self is delivered directly above.
+                    if relay.contains(&format!("\"from\":\"{pid}\""))
+                        && !relay.contains("\"type\":\"pair-ok\"")
+                    {
                         continue;
                     }
                 }

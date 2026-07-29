@@ -34,12 +34,20 @@ export interface SessionCallbacks {
   onClock?: (offsetMs: number, rttMs: number) => void;
 }
 
-const ICE_SERVERS: RTCIceServer[] = []; // LAN / Thunderbolt only — no public STUN required on same L2
+const ICE_SERVERS: RTCIceServer[] = [
+  // Helps when WebView hides LAN IPs behind *.local mDNS hostnames.
+  { urls: "stun:stun.cloudflare.com:3478" },
+];
 
-function preferHostCandidates(pc: RTCPeerConnection) {
-  // Soft preference: when gathering, host (incl. link-local) candidates are used first by default
-  // without TURN. We log candidate types for debugging Thunderbolt Bridge paths.
-  pc.onicecandidate = null;
+function lanIp(lanIps: string[]): string | undefined {
+  return lanIps.find((ip) => !ip.startsWith("169.254.")) ?? lanIps[0];
+}
+
+/** WKWebView/Chromium often emit UUID.local host candidates — rewrite to a real LAN IP. */
+function rewriteMdnsHost(text: string, lanIps: string[]): string {
+  const ip = lanIp(lanIps);
+  if (!ip) return text;
+  return text.replace(/\b[0-9a-f-]{36}\.local\b/gi, ip);
 }
 
 export class CableSession {
@@ -69,12 +77,19 @@ export class CableSession {
   private envelopeSeq = 0;
   private paired = false;
   private offering = false;
+  private initialOfferSent = false;
+  private lanIps: string[] = [];
+  private pendingIce: RTCIceCandidateInit[] = [];
 
   constructor(peerId: string, name: string, role: PeerRole, cbs: SessionCallbacks = {}) {
     this.peerId = peerId;
     this.name = name;
     this.role = role;
     this.cbs = cbs;
+  }
+
+  setLanIps(ips: string[]) {
+    this.lanIps = ips.filter((ip) => /^\d+\.\d+\.\d+\.\d+$/.test(ip));
   }
 
   private setPhase(p: SessionPhase) {
@@ -121,19 +136,23 @@ export class CableSession {
       iceTransportPolicy: "all",
       bundlePolicy: "max-bundle",
     });
-    preferHostCandidates(this.pc);
 
     this.pc.onicecandidate = (ev) => {
       if (!ev.candidate) return;
       const c = ev.candidate;
+      const candidate = rewriteMdnsHost(c.candidate, this.lanIps);
       this.log(`ICE ${c.type ?? "?"} ${c.address ?? ""}:${c.port ?? ""}`);
       this.sendSignal({
         type: "ice",
-        candidate: c.candidate,
+        candidate,
         sdpMid: c.sdpMid,
         sdpMLineIndex: c.sdpMLineIndex,
         from: this.peerId,
       });
+    };
+
+    this.pc.oniceconnectionstatechange = () => {
+      this.log(`ice: ${this.pc?.iceConnectionState}`);
     };
 
     this.pc.onconnectionstatechange = () => {
@@ -200,42 +219,60 @@ export class CableSession {
     if (type === "pair-ok" || type === "pairOk") {
       this.paired = true;
       this.log("paired");
+      // Offer only after pair succeeds — avoids premature SDP and double-offer races.
       if (this.role === "host" && this.pc) {
-        await this.makeOffer(true);
+        await this.makeOffer(false);
       }
       return;
     }
     if (type === "pair-fail" || type === "pairFail") {
       this.setPhase("failed");
-      this.log("pairing failed");
+      this.log("pairing failed — use the HOST machine's code, not this machine's");
       return;
     }
     if (type === "ready") {
-      // Host waits until a guest appears (peers) before offering.
+      // Host waits for pair-ok before offering.
       return;
     }
     if (type === "peers") {
       const peers = (msg as { peers?: string[] }).peers ?? [];
-      this.log(`signaling peers: ${peers.length}`);
-      if (this.role === "host" && this.paired && peers.length > 1) {
-        await this.makeOffer(true);
-      }
+      this.log(`peers: ${peers.length}`);
+      // Do not offer on peers alone — wait for pair-ok so guest can relay SDP/ICE.
       return;
     }
     if (type === "offer") {
       const m = msg as Extract<SignalingMessage, { type: "offer" }>;
       if (m.from === this.peerId) return;
-      await this.pc?.setRemoteDescription({ type: "offer", sdp: m.sdp });
-      const answer = await this.pc!.createAnswer();
-      await this.pc!.setLocalDescription(answer);
-      this.sendSignal({ type: "answer", sdp: answer.sdp!, from: this.peerId });
+      this.log("got offer");
+      try {
+        await this.pc?.setRemoteDescription({
+          type: "offer",
+          sdp: rewriteMdnsHost(m.sdp, this.lanIps),
+        });
+        await this.flushPendingIce();
+        const answer = await this.pc!.createAnswer();
+        await this.pc!.setLocalDescription(answer);
+        this.sendSignal({
+          type: "answer",
+          sdp: rewriteMdnsHost(answer.sdp!, this.lanIps),
+          from: this.peerId,
+        });
+        this.log("sent answer");
+      } catch (e) {
+        this.log(`offer failed: ${e}`);
+      }
       return;
     }
     if (type === "answer") {
       const m = msg as Extract<SignalingMessage, { type: "answer" }>;
       if (m.from === this.peerId) return;
       try {
-        await this.pc?.setRemoteDescription({ type: "answer", sdp: m.sdp });
+        await this.pc?.setRemoteDescription({
+          type: "answer",
+          sdp: rewriteMdnsHost(m.sdp, this.lanIps),
+        });
+        await this.flushPendingIce();
+        this.log("answer applied");
       } catch (e) {
         this.log(`answer apply failed: ${e}`);
       }
@@ -243,14 +280,31 @@ export class CableSession {
     }
     if (type === "ice") {
       const m = msg as Extract<SignalingMessage, { type: "ice" }>;
+      const init: RTCIceCandidateInit = {
+        candidate: rewriteMdnsHost(m.candidate, this.lanIps),
+        sdpMid: m.sdpMid,
+        sdpMLineIndex: m.sdpMLineIndex,
+      };
+      if (!this.pc?.remoteDescription) {
+        this.pendingIce.push(init);
+        return;
+      }
       try {
-        await this.pc?.addIceCandidate({
-          candidate: m.candidate,
-          sdpMid: m.sdpMid,
-          sdpMLineIndex: m.sdpMLineIndex,
-        });
+        await this.pc.addIceCandidate(init);
       } catch (e) {
         this.log(`ICE add failed: ${e}`);
+      }
+    }
+  }
+
+  private async flushPendingIce() {
+    if (!this.pc?.remoteDescription) return;
+    const queued = this.pendingIce.splice(0);
+    for (const init of queued) {
+      try {
+        await this.pc.addIceCandidate(init);
+      } catch (e) {
+        this.log(`ICE flush failed: ${e}`);
       }
     }
   }
@@ -258,15 +312,20 @@ export class CableSession {
   private async makeOffer(force = false) {
     if (!this.pc) return;
     if (this.offering) return;
-    // First offer only once unless forced (guest just joined after a premature gather).
+    if (!force && this.initialOfferSent) return;
     if (!force && this.pc.localDescription) return;
     this.offering = true;
     try {
       if (!this.chatDc && this.role === "host") this.createChannels();
       const offer = await this.pc.createOffer();
       await this.pc.setLocalDescription(offer);
-      this.sendSignal({ type: "offer", sdp: offer.sdp!, from: this.peerId });
-      this.log(force ? "sent offer (guest present)" : "sent offer");
+      this.sendSignal({
+        type: "offer",
+        sdp: rewriteMdnsHost(offer.sdp!, this.lanIps),
+        from: this.peerId,
+      });
+      this.initialOfferSent = true;
+      this.log(force ? "sent offer (renegotiate)" : "sent offer (guest paired)");
     } finally {
       this.offering = false;
     }
