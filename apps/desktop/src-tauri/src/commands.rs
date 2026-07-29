@@ -23,8 +23,10 @@ pub struct ClockSnapshot {
 #[derive(Serialize)]
 pub struct LocalAddress {
     pub ip: String,
+    pub iface: String,
     pub is_link_local: bool,
     pub is_private: bool,
+    pub is_thunderbolt: bool,
     pub hint: String,
 }
 
@@ -80,24 +82,36 @@ pub fn rotate_pairing_code(state: State<'_, AppState>) -> String {
 #[tauri::command]
 pub fn get_local_addresses() -> Vec<LocalAddress> {
     let mut out = Vec::new();
-    if let Ok(ip) = local_ip_address::local_ip() {
-        push_addr(&mut out, ip.to_string());
-    }
     if let Ok(list) = local_ip_address::list_afinet_netifas() {
-        for (_name, ip) in list {
-            push_addr(&mut out, ip.to_string());
+        for (name, ip) in list {
+            push_addr(&mut out, name, ip.to_string());
         }
     }
-    out.sort_by(|a, b| a.ip.cmp(&b.ip));
-    out.dedup_by(|a, b| a.ip == b.ip);
+    if out.is_empty() {
+        if let Ok(ip) = local_ip_address::local_ip() {
+            push_addr(&mut out, "default".into(), ip.to_string());
+        }
+    }
+    out.sort_by(|a, b| (&a.iface, &a.ip).cmp(&(&b.iface, &b.ip)));
+    out.dedup_by(|a, b| a.ip == b.ip && a.iface == b.iface);
     out
 }
 
-fn push_addr(out: &mut Vec<LocalAddress>, ip: String) {
+fn is_thunderbolt_iface(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.contains("thunderbolt")
+        || n.contains("usb4")
+        || n.contains("tb3")
+        || n.contains("tb4")
+        || n.starts_with("bridge") // macOS Thunderbolt Bridge is often bridge0
+}
+
+fn push_addr(out: &mut Vec<LocalAddress>, iface: String, ip: String) {
     if ip.contains(':') {
         return; // skip v6 for now in UI list
     }
     let is_link_local = ip.starts_with("169.254.");
+    let is_thunderbolt = is_thunderbolt_iface(&iface);
     let is_private = ip.starts_with("10.")
         || ip.starts_with("192.168.")
         || ip.starts_with("172.16.")
@@ -108,8 +122,11 @@ fn push_addr(out: &mut Vec<LocalAddress>, ip: String) {
         || ip.starts_with("172.30.")
         || ip.starts_with("172.31.")
         || is_link_local;
-    let hint = if is_link_local {
-        "thunderbolt-or-link-local".into()
+    // APIPA 169.254 on Wi-Fi/Bluetooth is NOT Thunderbolt — only TB-named ifaces count.
+    let hint = if is_thunderbolt {
+        "thunderbolt".into()
+    } else if is_link_local {
+        "apipa-link-local".into()
     } else if is_private {
         "lan-private".into()
     } else {
@@ -117,8 +134,10 @@ fn push_addr(out: &mut Vec<LocalAddress>, ip: String) {
     };
     out.push(LocalAddress {
         ip,
+        iface,
         is_link_local,
         is_private,
+        is_thunderbolt,
         hint,
     });
 }
@@ -126,10 +145,14 @@ fn push_addr(out: &mut Vec<LocalAddress>, ip: String) {
 #[tauri::command]
 pub fn classify_link_hint(state: State<'_, AppState>) -> String {
     let addrs = get_local_addresses();
-    if addrs.iter().any(|a| a.is_link_local) {
+    if addrs.iter().any(|a| a.is_thunderbolt) {
         return "thunderbolt".into();
     }
-    if *state.host_running.read() {
+    if addrs
+        .iter()
+        .any(|a| a.is_private && !a.is_link_local)
+        || *state.host_running.read()
+    {
         return "wifi".into();
     }
     "unknown".into()

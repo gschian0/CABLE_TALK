@@ -127,9 +127,6 @@ export class CableSession {
       if (!ev.candidate) return;
       const c = ev.candidate;
       this.log(`ICE ${c.type ?? "?"} ${c.address ?? ""}:${c.port ?? ""}`);
-      if (c.address?.startsWith("169.254.")) {
-        this.linkType = "thunderbolt";
-      }
       this.sendSignal({
         type: "ice",
         candidate: c.candidate,
@@ -144,6 +141,7 @@ export class CableSession {
       this.log(`pc state: ${s}`);
       if (s === "connected") {
         this.setPhase("connected");
+        void this.inferLinkFromSelectedPair();
         this.startMeters();
         this.startClockSync();
       }
@@ -422,6 +420,41 @@ export class CableSession {
     };
     tick();
     window.setInterval(tick, 2000);
+  }
+
+  private async inferLinkFromSelectedPair() {
+    if (!this.pc) return;
+    try {
+      const stats = await this.pc.getStats();
+      let local = "";
+      let remote = "";
+      const candidates = new Map<string, string>();
+      stats.forEach((r) => {
+        if (r.type === "local-candidate" || r.type === "remote-candidate") {
+          const addr = String((r as RTCIceCandidateStats).address ?? "");
+          candidates.set(r.id, addr);
+        }
+        if (r.type === "candidate-pair" && (r as RTCIceCandidatePairStats).state === "succeeded") {
+          const pair = r as RTCIceCandidatePairStats;
+          local = candidates.get(pair.localCandidateId) ?? local;
+          remote = candidates.get(pair.remoteCandidateId) ?? remote;
+        }
+      });
+      const path = `${local} ${remote}`;
+      // Only keep thunderbolt if the host/UI already classified a TB iface.
+      // APIPA 169.254 on Wi-Fi must not flip the badge.
+      if (this.linkType === "thunderbolt") {
+        this.log(`link path (TB preferred): ${path}`);
+        return;
+      }
+      if (/192\.168\.|10\.|172\.(1[6-9]|2\d|3[0-1])\./.test(path)) {
+        this.linkType = "wifi";
+      }
+      this.log(`link path: ${path} → ${this.linkType}`);
+      this.sendControl({ kind: "link-hint", linkType: this.linkType });
+    } catch (e) {
+      this.log(`link infer failed: ${e}`);
+    }
   }
 
   private startMeters() {

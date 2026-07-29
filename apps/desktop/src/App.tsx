@@ -36,8 +36,10 @@ interface DiscoveredPeer {
 
 interface LocalAddress {
   ip: string;
+  iface: string;
   is_link_local: boolean;
   is_private: boolean;
+  is_thunderbolt: boolean;
   hint: string;
 }
 
@@ -169,9 +171,9 @@ export default function App() {
   }, []);
 
   const linkBadge = useMemo(() => {
-    if (addrs.some((a) => a.is_link_local)) return "thunderbolt";
-    if (addrs.some((a) => a.is_private)) return "lan";
-    return meters.linkType;
+    if (addrs.some((a) => a.is_thunderbolt)) return "thunderbolt";
+    if (addrs.some((a) => a.is_private && !a.is_link_local)) return "wifi";
+    return meters.linkType === "thunderbolt" ? "unknown" : meters.linkType;
   }, [addrs, meters.linkType]);
 
   async function hostSession() {
@@ -460,14 +462,18 @@ export default function App() {
               <div className="muted">Local addresses</div>
               <ul className="peer-list">
                 {addrs.map((a) => (
-                  <li key={a.ip}>
+                  <li key={`${a.iface}-${a.ip}`}>
                     <span>
                       {a.ip}{" "}
-                      <span className="muted">{a.hint}</span>
+                      <span className="muted">
+                        {a.iface} · {a.hint}
+                      </span>
                     </span>
-                    {a.is_link_local && (
-                      <span className="status-pill on">TB / link-local</span>
-                    )}
+                    {a.is_thunderbolt ? (
+                      <span className="status-pill on">Thunderbolt</span>
+                    ) : a.is_link_local ? (
+                      <span className="status-pill">APIPA</span>
+                    ) : null}
                   </li>
                 ))}
               </ul>
