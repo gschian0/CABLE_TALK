@@ -80,6 +80,7 @@ export class CableSession {
   private initialOfferSent = false;
   private lanIps: string[] = [];
   private pendingIce: RTCIceCandidateInit[] = [];
+  private remoteStream: MediaStream | null = null;
 
   constructor(peerId: string, name: string, role: PeerRole, cbs: SessionCallbacks = {}) {
     this.peerId = peerId;
@@ -170,7 +171,23 @@ export class CableSession {
     };
 
     this.pc.ontrack = (ev) => {
-      const stream = ev.streams[0] ?? new MediaStream([ev.track]);
+      // Accumulate tracks — replacing srcObject per ontrack drops earlier audio/video.
+      if (!this.remoteStream) this.remoteStream = new MediaStream();
+      const stream = this.remoteStream;
+      if (!stream.getTracks().some((t) => t.id === ev.track.id)) {
+        stream.addTrack(ev.track);
+      }
+      // Also pull any sibling tracks from the browser's bundled stream.
+      for (const t of ev.streams[0]?.getTracks() ?? []) {
+        if (!stream.getTracks().some((x) => x.id === t.id)) stream.addTrack(t);
+      }
+      ev.track.onunmute = () => {
+        this.cbs.onRemoteStream?.(stream);
+      };
+      this.log(
+        `remote track ${ev.track.kind} (${ev.track.label || ev.track.id}) — ` +
+          `a=${stream.getAudioTracks().length} v=${stream.getVideoTracks().length}`
+      );
       this.cbs.onRemoteStream?.(stream);
     };
 
@@ -560,9 +577,18 @@ export class CableSession {
     for (const track of stream.getTracks()) {
       const sender =
         this.pc.getSenders().find((s) => s.track?.kind === track.kind) ??
-        this.pc.getTransceivers().find((t) => t.receiver.track.kind === track.kind)?.sender;
+        this.pc
+          .getTransceivers()
+          .find((t) => (t.sender.track?.kind ?? t.receiver.track?.kind) === track.kind)
+          ?.sender;
       if (sender) {
         await sender.replaceTrack(track);
+        // Ensure direction allows sending after we attach a track.
+        const transceiver = this.pc.getTransceivers().find((t) => t.sender === sender);
+        if (transceiver && transceiver.direction === "recvonly") {
+          transceiver.direction = "sendrecv";
+          needRenegotiate = true;
+        }
         this.log(`replaced ${track.kind} track`);
       } else {
         this.pc.addTrack(track, stream);
@@ -573,7 +599,7 @@ export class CableSession {
     // Drop outbound audio if the new mix has none (mute / clear patch).
     if (stream.getAudioTracks().length === 0) {
       for (const sender of this.pc.getSenders()) {
-        if (sender.track?.kind === "audio") {
+        if ((sender.track?.kind ?? this.pc.getTransceivers().find((t) => t.sender === sender)?.receiver.track.kind) === "audio") {
           await sender.replaceTrack(null);
         }
       }
@@ -685,6 +711,8 @@ export class CableSession {
     this.pc?.close();
     this.ws?.close();
     this.localStream?.getTracks().forEach((t) => t.stop());
+    this.remoteStream = null;
+    this.cbs.onRemoteStream?.(null);
     this.setPhase("idle");
   }
 }

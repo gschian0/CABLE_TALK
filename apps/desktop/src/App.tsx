@@ -97,11 +97,62 @@ export default function App() {
   const sessionRef = useRef<CableSession | null>(null);
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const remoteVideoRef = useRef<HTMLVideoElement>(null);
+  const remoteAudioRef = useRef<HTMLAudioElement>(null);
   const audioStreamsRef = useRef<Map<string, MediaStream>>(new Map());
   const videoStreamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const connected = phase === "connected";
+
+  function attachRemoteMedia(stream: MediaStream | null) {
+    const video = remoteVideoRef.current;
+    const audio = remoteAudioRef.current;
+    if (video) {
+      video.srcObject = stream;
+      video.muted = false;
+      video.volume = 1;
+      void video.play().catch(() => undefined);
+    }
+    if (audio) {
+      // Dedicated audio element — WKWebView often won't play remote audio via <video> alone.
+      const audioOnly = stream
+        ? new MediaStream(stream.getAudioTracks())
+        : null;
+      audio.srcObject = audioOnly;
+      audio.muted = false;
+      audio.volume = 1;
+      void audio.play().catch((e) => {
+        setLogs((l) => [
+          `remote audio blocked (${e}) — click Enable sound`,
+          ...l,
+        ].slice(0, 80));
+      });
+    }
+    if (stream) {
+      setLogs((l) => [
+        `remote media a=${stream.getAudioTracks().length} v=${stream.getVideoTracks().length}`,
+        ...l,
+      ].slice(0, 80));
+    }
+  }
+
+  async function enableRemoteSound() {
+    const audio = remoteAudioRef.current;
+    const video = remoteVideoRef.current;
+    try {
+      if (audio) {
+        audio.muted = false;
+        await audio.play();
+      }
+      if (video) {
+        video.muted = false;
+        await video.play();
+      }
+      setLogs((l) => ["remote sound enabled", ...l].slice(0, 80));
+    } catch (e) {
+      setLogs((l) => [`enable sound failed: ${e}`, ...l].slice(0, 80));
+    }
+  }
 
   const refreshIdentity = useCallback(async () => {
     try {
@@ -189,11 +240,7 @@ export default function App() {
       onLog: (line) => setLogs((l) => [line, ...l].slice(0, 80)),
       onClock: (offsetMs, rttMs) =>
         setMeters((m) => ({ ...m, clockOffsetMs: offsetMs, rttMs })),
-      onRemoteStream: (stream) => {
-        if (remoteVideoRef.current) {
-          remoteVideoRef.current.srcObject = stream;
-        }
-      },
+      onRemoteStream: attachRemoteMedia,
       onControl: onControlMessage,
       onDataProgress: (info) =>
         setTransfer(
@@ -212,7 +259,10 @@ export default function App() {
     session.setLinkType(linkBadge === "thunderbolt" ? "thunderbolt" : "wifi");
     await session.connect(`ws://127.0.0.1:${port}`);
     const lan = addrs.find((a) => a.is_private && !a.is_link_local)?.ip ?? "192.168.x.x";
-    setLogs((l) => [`hosting — Join ${lan}:${port} with code ${identity.pairing_code ?? "?"}`, ...l]);
+    setLogs((l) => [
+      `hosting — Join ${lan}:${port} with code ${identity.pairing_code ?? "?"}`,
+      ...l,
+    ]);
   }
 
   async function joinSession(host = joinHost, port = joinPort, code = joinCode) {
@@ -228,11 +278,7 @@ export default function App() {
       onLog: (line) => setLogs((l) => [line, ...l].slice(0, 80)),
       onClock: (offsetMs, rttMs) =>
         setMeters((m) => ({ ...m, clockOffsetMs: offsetMs, rttMs })),
-      onRemoteStream: (stream) => {
-        if (remoteVideoRef.current) {
-          remoteVideoRef.current.srcObject = stream;
-        }
-      },
+      onRemoteStream: attachRemoteMedia,
       onControl: onControlMessage,
       onDataProgress: (info) =>
         setTransfer(
@@ -658,8 +704,17 @@ export default function App() {
             </div>
             <div className="video-box">
               <video ref={remoteVideoRef} autoPlay playsInline />
+              <audio ref={remoteAudioRef} autoPlay />
               <label>remote</label>
             </div>
+          </div>
+          <div className="row">
+            <button type="button" disabled={!connected} onClick={() => void enableRemoteSound()}>
+              Enable remote sound
+            </button>
+            <span className="muted">
+              Click if Windows audio is silent (macOS autoplay block).
+            </span>
           </div>
 
           <div className="router stack">
